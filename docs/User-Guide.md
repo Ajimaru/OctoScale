@@ -235,7 +235,7 @@ Add each OctoPrint instance with name, host, port, and API key (OctoPrint → Se
 
 Display brightness and the three idle timeouts, LED brightness, buzzer mode, and both themes. Firmware updates can be uploaded directly or pulled from a URL.
 
-The System card lists the **Reset log**: the last five restarts, each with its cause and how long the device ran before it. Red entries (Brownout, Panic, Watchdog) were unplanned; several Brownouts a few seconds apart are a power-supply loop, not a firmware fault. A dash instead of a time means the device had lost power, for example by being unplugged. **clear** empties the log; `/resetlog` holds the last 20 boots.
+The System card lists the **Reset log**: the last five restarts, each with its cause, its boot date and time, and how long the device ran before it. Times are shown in the browser's timezone; the device gets UTC over NTP, so an entry can carry a dash instead of a time until the first sync. Red entries (Brownout, Panic, Watchdog) were unplanned; several Brownouts a few seconds apart are a power-supply loop, not a firmware fault. A dash instead of a duration means the device had lost power, for example by being unplugged. **clear** empties the log; `/resetlog` holds the last 20 boots.
 
 Configuration backup exports as AES-256-CBC encrypted JSON. API keys are never written in plaintext, so a backup file is safe to keep off the device — but it is also unreadable without the passphrase, so store that somewhere durable.
 
