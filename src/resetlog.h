@@ -3,6 +3,8 @@
 #include <ArduinoJson.h>
 #include <Preferences.h>
 #include <esp_attr.h>
+#include <esp_private/esp_clk.h>
+#include <esp_sntp.h>
 #include <esp_system.h>
 #include <time.h>
 
@@ -21,11 +23,10 @@
 // entry WITH an uptime means the supply dropped too briefly to clear RTC memory.
 //
 // Timestamps are UTC epoch seconds from NTP (configTime() in setup()). A boot that
-// happens before the clock ever synced gets its time backfilled by resetLogTick() as
-// soon as time() is valid, so a later boot still shows when the earlier one started.
-// The RTC also carries the last seen epoch: if a reset keeps RTC memory, the new boot
-// knows its approximate start time even before NTP answers -- which matters for a boot
-// loop that never survives long enough to sync. 0 / null in the JSON means "not known".
+// happens before NTP answers can estimate its start from the retained RTC clock,
+// including time spent in setup before the first tick. resetLogTick() replaces that
+// estimate (or fills in an unknown timestamp) after this boot synchronizes.
+// 0 / null in the JSON means "not known".
 
 static const int RESETLOG_LEN = 20;
 static const uint32_t RESETLOG_UNKNOWN = 0xFFFFFFFFu;
@@ -63,96 +64,128 @@ struct ResetLog {
   ResetLogEntry e[RESETLOG_LEN];  // boot n sits in slot (n - 1) % RESETLOG_LEN
 };
 
-// Written in setup() and by /resetlog/clear, read by the web handlers -- all on the
-// loop task, so no lock.
+// Updated in setup(), the loop and /resetlog/clear, all on the same task.
 static ResetLog g_resetLog;
+static bool g_resetLogAwaitingSync;
+static bool g_resetLogPending;
+static bool g_resetLogNeedsLoad;
+static uint32_t g_resetLogLastFailure;
+static const uint32_t RESETLOG_RETRY_MS = 30000;
 
 RTC_NOINIT_ATTR static uint32_t g_rtcUptime;
 RTC_NOINIT_ATTR static uint32_t g_rtcUptimeCheck;  // ~g_rtcUptime while valid
-RTC_NOINIT_ATTR static uint32_t g_rtcEpoch;        // UTC at that uptime, 0 before NTP sync
-RTC_NOINIT_ATTR static uint32_t g_rtcEpochCheck;   // ~g_rtcEpoch while valid
+RTC_NOINIT_ATTR static volatile uint64_t g_rtcEpochTime;  // RTC counter in us at the sample
+RTC_NOINIT_ATTR static volatile uint32_t g_rtcEpoch;      // UTC at that sample
+RTC_NOINIT_ATTR static volatile uint32_t g_rtcEpochCheck; // ~g_rtcEpoch while valid
+
+inline uint32_t resetLogWallEpoch() {
+  // Widen time_t before comparing: the 2100 bound does not fit signed 32-bit time_t.
+  const int64_t now = (int64_t)time(nullptr);
+  return now >= RESETLOG_EPOCH_MIN && now <= RESETLOG_EPOCH_MAX ? (uint32_t)now : 0;
+}
+
+inline void resetLogSaveRtcEpoch(uint32_t ep, uint64_t rtcTime) {
+  // Leave the sample invalid if a reset interrupts the writes.
+  g_rtcEpochCheck = 0;
+  g_rtcEpochTime = rtcTime;
+  g_rtcEpoch = ep;
+  g_rtcEpochCheck = ~ep;
+}
+
+inline bool resetLogLoadHistory(Preferences &p) {
+  ResetLog saved = {};
+  const size_t len = p.getBytesLength("log");
+  if (len == sizeof(saved)) {
+    if (p.getBytes("log", &saved, sizeof(saved)) != sizeof(saved)) return false;
+  } else if (len == sizeof(ResetLogV1)) {
+    ResetLogV1 old;
+    if (p.getBytes("log", &old, sizeof(old)) != sizeof(old)) return false;
+    saved.boots = old.boots;
+    for (int i = 0; i < RESETLOG_LEN; i++) {
+      saved.e[i].boot = old.e[i].boot;
+      saved.e[i].prevUptime = old.e[i].prevUptime;
+      saved.e[i].reason = old.e[i].reason;
+    }
+  }
+  // Before the first successful read, slot zero holds this boot's entry.
+  ResetLogEntry current = g_resetLog.e[0];
+  current.boot = ++saved.boots;
+  saved.e[(current.boot - 1) % RESETLOG_LEN] = current;
+  g_resetLog = saved;
+  return true;
+}
+
+inline void resetLogPersist() {
+  Preferences p;
+  g_resetLogPending = true;
+  if (p.begin("resetlog", false)) {
+    // If opening or reading failed on boot, recover the old history before rewriting.
+    if (g_resetLogNeedsLoad) g_resetLogNeedsLoad = !resetLogLoadHistory(p);
+    if (!g_resetLogNeedsLoad)
+      g_resetLogPending = p.putBytes("log", &g_resetLog, sizeof(g_resetLog)) != sizeof(g_resetLog);
+    p.end();
+  }
+  if (g_resetLogPending) g_resetLogLastFailure = millis();
+}
 
 // Once, early in setup(): before WiFi starts, whose start-up current is a classic
 // brownout trigger, so a boot that dies there has already been counted.
 inline void resetLogBoot() {
   const bool rtcValid = g_rtcUptimeCheck == ~g_rtcUptime;
-  uint32_t prev = rtcValid ? g_rtcUptime : RESETLOG_UNKNOWN;
-  // The last tick is at most a second before the reset, so its wall clock is a good
-  // estimate for this boot's start. Its own check word keeps first-boot-after-flash
-  // garbage out -- with only the range check, half of all random values pass it.
-  uint32_t estEpoch = 0;
-  if (rtcValid && g_rtcEpochCheck == ~g_rtcEpoch &&
-      g_rtcEpoch >= RESETLOG_EPOCH_MIN && g_rtcEpoch <= RESETLOG_EPOCH_MAX)
-    estEpoch = g_rtcEpoch + 1;
-
-  Preferences p;
-  p.begin("resetlog", false);
-  const size_t len = p.getBytesLength("log");
-  bool loaded = false;
-  if (len == sizeof(g_resetLog)) {
-    loaded = p.getBytes("log", &g_resetLog, sizeof(g_resetLog)) ==
-             sizeof(g_resetLog);
-  } else if (len == sizeof(ResetLogV1)) {
-    ResetLogV1 old;
-    if (p.getBytes("log", &old, sizeof(old)) == sizeof(old)) {
-      memset(&g_resetLog, 0, sizeof(g_resetLog));
-      g_resetLog.boots = old.boots;
-      for (int i = 0; i < RESETLOG_LEN; i++) {
-        g_resetLog.e[i].boot = old.e[i].boot;
-        g_resetLog.e[i].prevUptime = old.e[i].prevUptime;
-        g_resetLog.e[i].reason = old.e[i].reason;
-      }
-      loaded = true;
-    }
+  const uint32_t prev = rtcValid ? g_rtcUptime : RESETLOG_UNKNOWN;
+  const uint32_t up = millis() / 1000;
+  const uint64_t rtcTime = esp_clk_rtc_time();
+  uint64_t ep = resetLogWallEpoch();
+  if (ep) {
+    // The system clock can survive reset, even if the previous boot synced during
+    // setup and never reached its first tick.
+    resetLogSaveRtcEpoch((uint32_t)ep, rtcTime);
+  } else if (g_rtcEpochCheck == ~g_rtcEpoch &&
+             g_rtcEpoch >= RESETLOG_EPOCH_MIN && g_rtcEpoch <= RESETLOG_EPOCH_MAX &&
+             g_rtcEpochTime && rtcTime >= g_rtcEpochTime) {
+    ep = g_rtcEpoch + (rtcTime - g_rtcEpochTime) / 1000000;
+  } else {
+    g_rtcEpochCheck = 0;
   }
-  if (!loaded) memset(&g_resetLog, 0, sizeof(g_resetLog));
-  g_resetLog.boots++;
-  ResetLogEntry &e = g_resetLog.e[(g_resetLog.boots - 1) % RESETLOG_LEN];
-  e.boot = g_resetLog.boots;
-  e.prevUptime = prev;
-  e.epoch = estEpoch;
-  e.reason = (uint8_t)esp_reset_reason();
-  p.putBytes("log", &g_resetLog, sizeof(g_resetLog));
-  p.end();
-  g_rtcUptime = 0;
-  g_rtcEpoch = 0;
-  g_rtcEpochCheck = ~0u;
-  g_rtcUptimeCheck = ~0u;
+  const uint32_t estEpoch = ep >= RESETLOG_EPOCH_MIN + up && ep <= RESETLOG_EPOCH_MAX
+                                ? (uint32_t)ep - up : 0;
+  g_rtcUptime = up;
+  g_rtcUptimeCheck = ~up;
+  g_resetLogAwaitingSync = true;
+
+  g_resetLog.boots = 1;
+  g_resetLog.e[0] = {1, prev, estEpoch, (uint8_t)esp_reset_reason(), {}};
+  g_resetLogNeedsLoad = true;
+  resetLogPersist();
 }
 
-// Once a second from loop(). Uptime first, epoch, check word second: a reset between
-// the writes leaves a mismatch, which the next boot reads as "unknown" rather than
-// wrong.
+// Once a second from loop().
 inline void resetLogTick() {
-  uint32_t up = millis() / 1000;
-  // int64_t, not time_t: time_t is 32-bit signed in this core, so casting the 2100
-  // bound to it would overflow to a negative and reject every real timestamp.
-  const int64_t now = (int64_t)time(nullptr);
-  const uint32_t ep = (now >= (int64_t)RESETLOG_EPOCH_MIN &&
-                       now <= (int64_t)RESETLOG_EPOCH_MAX)
-                          ? (uint32_t)now
-                          : 0;
+  const uint32_t up = millis() / 1000;
+  const bool synced = g_resetLogAwaitingSync &&
+                      sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED;
+  const uint32_t ep = resetLogWallEpoch();
   g_rtcUptime = up;
-  g_rtcEpoch = ep;
-  g_rtcEpochCheck = ~ep;
   g_rtcUptimeCheck = ~up;
-  // First valid clock after boot: stamp the current boot's entry. An estimate from
-  // RTC memory is left alone -- it is within a second, and correcting it would cost an
-  // extra NVS write on every boot after NTP sync.
-  if (ep && g_resetLog.boots) {
-    ResetLogEntry &e = g_resetLog.e[(g_resetLog.boots - 1) % RESETLOG_LEN];
-    if (e.epoch == 0) {
+  bool epochChanged = false;
+  if (synced && ep >= RESETLOG_EPOCH_MIN + up) {
+    g_resetLogAwaitingSync = false;
+    if (g_resetLog.boots) {
+      ResetLogEntry &e = g_resetLog.e[(g_resetLog.boots - 1) % RESETLOG_LEN];
+      epochChanged = e.epoch != ep - up;
       e.epoch = ep - up;
-      Preferences p;
-      p.begin("resetlog", false);
-      p.putBytes("log", &g_resetLog, sizeof(g_resetLog));
-      p.end();
     }
   }
+  if (ep && !g_resetLogAwaitingSync) resetLogSaveRtcEpoch(ep, esp_clk_rtc_time());
+
+  if (g_resetLogPending ? (uint32_t)(millis() - g_resetLogLastFailure) >= RESETLOG_RETRY_MS
+                        : epochChanged)
+    resetLogPersist();
 }
 
 inline void resetLogClear() {
   memset(&g_resetLog, 0, sizeof(g_resetLog));
+  g_resetLogPending = false;  // The pending log was explicitly discarded.
   Preferences p;
   p.begin("resetlog", false);
   p.remove("log");
