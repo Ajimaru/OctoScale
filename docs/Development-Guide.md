@@ -122,7 +122,7 @@ The 3.3 V capacitor belongs at the **converter output**, not at the ESP32-S3's `
 
 If the device resets unpredictably, read `resetReason` from `/system` first: value 9 is a brownout and points at the supply path rather than at firmware. Prefer a short, thick, direct connection, and put any remote power switching on the mains side of the 5 V supply rather than in the low-voltage path.
 
-`resetReason` only reports the last reset. `/resetlog` keeps the last 20 boots in NVS, each with its reset reason and how long the boot before it ran, so a brownout loop that has settled again is still visible; the System card shows the newest five. The uptime survives in RTC memory, which a real power loss clears, so power-on entries usually carry no uptime. `POST /resetlog/clear` empties the log.
+`resetReason` only reports the last reset. `/resetlog` keeps the last 20 boots in NVS, each with its reset reason, its boot time (`epoch`, UTC from NTP; `null` until the first sync) and how long the boot before it ran, so a brownout loop that has settled again is still visible; the System card shows the newest five. The uptime survives in RTC memory, which a real power loss clears, so power-on entries usually carry no uptime; the last synced epoch rides along in RTC memory, so a reset that keeps that memory can still date the new boot before NTP answers. `POST /resetlog/clear` empties the log.
 
 ## Input handling
 

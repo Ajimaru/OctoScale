@@ -3329,8 +3329,9 @@ void startWebServer() {
     ESP.restart();
   });
 
-  // Reset history (resetlog.h): GET -> {boots, entries: [{boot, reason, prevUptime}]},
-  // newest first. Clearing is POST for the same reason as /reboot.
+  // Reset history (resetlog.h): GET -> {boots, entries: [{boot, reason, prevUptime,
+  // epoch}]}, newest first, epoch = UTC boot time (null if not known). Clearing is POST
+  // for the same reason as /reboot.
   server.on("/resetlog", HTTP_GET, []() {
     JsonDocument doc;
     doc["boots"] = g_resetLog.boots;
@@ -3963,6 +3964,11 @@ void setup() {
 
   Serial.print("WiFi connected. IP: ");
   Serial.println(WiFi.localIP());
+  // Wall clock for the reset log: SNTP, UTC only (offset 0) -- the web UI renders the
+  // epoch in the browser's timezone, so the firmware needs no TZ. An unreachable NTP
+  // server is not fatal: entries stay without a time until a sync succeeds, and
+  // resetLogTick() backfills the current boot once it does.
+  configTime(0, 0, "pool.ntp.org", "time.cloudflare.com");
   ledPin2Apply();               // GPIO 2 LED on = connected (unless switched off)
   g_ledState = LED_CONNECTED;   // green status LED
   ledTick();

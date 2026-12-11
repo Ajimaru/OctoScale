@@ -1406,15 +1406,25 @@ static const char INDEX_HTML[] PROGMEM =
     // deliberate software/OTA restart -- brownout, panic, and both watchdog kinds.
     "function rrbad(n){return n===4||n===5||n===6||n===7||n===9;}"
     // Reset history rows for the System card (/system's resetLog, newest first). Each
-    // entry is the reset that started a boot plus how long the boot before it ran, so
-    // a run of short times with Brownout is a supply loop. A dash instead of a time
-    // means the chip lost power, which also clears the RTC memory the uptime lives in.
+    // entry is the reset that started a boot, when that boot started, and how long the
+    // boot before it ran -- a run of short times with Brownout is a supply loop. A dash
+    // for the time means the clock had not synced yet; a dash for the duration means the
+    // chip lost power, which also clears the RTC memory the uptime lives in.
     "function rldur(s){return s<60?s+'s':upt(s);}"
+    // Boot time in the browser's timezone (the firmware stores UTC); the full form is
+    // the row's tooltip. Empty when the entry has no time, e.g. a power loss before the
+    // first NTP sync.
+    "function rlwhen(s){if(!s)return '';var d=new Date(s*1000);"
+    "return d.toLocaleDateString(undefined,{day:'2-digit',month:'2-digit'})+' '+"
+    "d.toLocaleTimeString(undefined,{hour:'2-digit',minute:'2-digit'});}"
+    "function rlfull(s){return s?new Date(s*1000).toLocaleString():'';}"
     "function rlrows(o){if(!o.resetLog||!o.resetLog.length)return '';"
     "var h='<div class=\"row\"><span class=\"k\">Reset log</span><span class=\"v mono\">'+o.boots+' boots \\u00b7 "
     "<a href=\"#\" onclick=\"return rlclear()\">clear</a></span></div>';"
-    "o.resetLog.forEach(function(e){h+='<div class=\"row\"><span class=\"k\"'+(rrbad(e.reason)?' style=\"color:#e55\"':'')+'>#'"
-    "+e.boot+' '+rrn(e.reason)+'</span><span class=\"v mono\">'+(e.prevUptime==null?'\\u2013':'after '+rldur(e.prevUptime))+'</span></div>';});"
+    "o.resetLog.forEach(function(e){var t=rlwhen(e.epoch);"
+    "h+='<div class=\"row\"><span class=\"k\"'+(rrbad(e.reason)?' style=\"color:#e55\"':'')+'>#'"
+    "+e.boot+' '+rrn(e.reason)+'</span><span class=\"v mono\" title=\"'+rlfull(e.epoch)+'\">'"
+    "+(t||'\\u2013')+(e.prevUptime==null?'':' \\u00b7 after '+rldur(e.prevUptime))+'</span></div>';});"
     "return h;}"
     "function rlclear(){if(confirm('Clear the reset log?'))fetch('/resetlog/clear',{method:'POST'}).then(sysupd);return false;}"
     "function fwToggle(enabled){fwOnlineEnabled=enabled;"
