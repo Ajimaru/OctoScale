@@ -278,6 +278,42 @@ static const long SCALE_STUCK_TOLERANCE = 8;  // ADC counts, see above
 static const uint32_t SCALE_STUCK_MS = 5000;  // frozen this long -> power-cycle the HX711
 volatile uint8_t g_scaleNoiseIdx = 0;
 
+// ---- Smoothing, display value and auto-zero tracking ---------------------------------
+// g_weight is the moving average that gets saved; g_weightDisplay is what the TFT and web
+// UI show (dead band around zero + hysteresis, so the last digit stops jumping).
+static const uint8_t  SCALE_AVG_SAMPLES = 8;          // moving average, ~0.8 s at 10 SPS
+static const float    SCALE_STEP_G = 2.0f;            // bigger jump restarts the average
+static const float    SCALE_DISPLAY_ZERO_G = 1.0f;    // display leaves 0 at or above this
+static const float    SCALE_DISPLAY_ZERO_IN_G = 0.8f; // and falls back to 0 below this
+static const float    SCALE_DISPLAY_HYST_G = 0.4f;    // shown value moves only past this (slow wander ~+-0.15 g)
+// Auto-zero tracking: an empty, quiet scale is pulled back to zero in discrete steps, each
+// step is logged as an event. The total is capped so a real slow load cannot vanish.
+static const float    SCALE_AZT_BAND_G = 1.0f;        // only this close to zero
+static const float    SCALE_AZT_MIN_STEP_G = 0.3f;    // smaller deviations are noise
+static const float    SCALE_AZT_QUIET_G = 0.3f;       // max spread in the window = quiet
+// The resting reading wanders slowly by about +-0.2 g, so a step is decided on the mean
+// of the whole quiet period, not on the short moving average.
+static const uint32_t SCALE_AZT_QUIET_MS = 10000;     // quiet this long before a step
+static const float    SCALE_AZT_MAX_G = 3.0f;         // total correction since tare/boot
+#define SCALE_AZT_EVENTS 3
+
+volatile float g_weightDisplay = 0.0f;  // shown weight (g)
+volatile float g_weightUnclamped = 0.0f;  // moving average before the clamp at 0 (g)
+bool g_zeroTrackEnabled = true;         // NVS "azt"
+volatile float g_zeroTrackG = 0.0f;     // correction applied since tare/boot (g)
+volatile bool g_zeroTrackLimited = false;
+struct ZeroTrackEvent {
+  uint32_t epoch;  // UTC, 0 = no time sync yet
+  uint32_t atMs;   // millis() of the step
+  float stepG;
+  float totalG;
+  bool limited;
+};
+// Written by scaleTask (core 0), read by /scaleinfo (core 1) -> guarded by a spinlock.
+ZeroTrackEvent g_zeroTrackEvents[SCALE_AZT_EVENTS];
+uint8_t g_zeroTrackEventCount = 0;
+static portMUX_TYPE g_zeroTrackMux = portMUX_INITIALIZER_UNLOCKED;
+
 String g_lastUid = "";       // UID of the last detected tag (hex), from the PN5180 poll
 String g_lastTagData = "";   // text read back from the tag (ID pages)
 long g_lastSpoolId = -1;     // databaseId parsed from the tag (-1 = none)
@@ -1730,7 +1766,7 @@ void startWebServer() {
   // Format: "<grams>|<zeroState>|<deviation g>", e.g. "812.3|suspect|811.9".
   server.on("/weight", []() {
     server.send(200, "text/plain",
-                String(g_weight, 1) + "|" + scaleZeroStateName(g_scaleZeroState) + "|" +
+                String(g_weightDisplay, 1) + "|" + scaleZeroStateName(g_scaleZeroState) + "|" +
                 String(scaleZeroDeltaGrams(), 1));
   });
 
@@ -1792,6 +1828,43 @@ void startWebServer() {
       doc["noiseStdDev"] = nullptr;
       doc["noiseSamples"] = n;
     }
+    // Auto-zero tracking: running total, current residual and the last steps.
+    doc["zeroTrackEnabled"] = g_zeroTrackEnabled;
+    doc["zeroTrackG"] = g_zeroTrackG;
+    doc["zeroTrackMaxG"] = SCALE_AZT_MAX_G;
+    doc["zeroTrackLimited"] = g_zeroTrackLimited;
+    doc["zeroDriftG"] = g_weightUnclamped;
+    ZeroTrackEvent ev[SCALE_AZT_EVENTS];
+    uint8_t evn;
+    taskENTER_CRITICAL(&g_zeroTrackMux);
+    evn = g_zeroTrackEventCount;
+    for (uint8_t i = 0; i < evn; i++) ev[i] = g_zeroTrackEvents[i];
+    taskEXIT_CRITICAL(&g_zeroTrackMux);
+    JsonArray evs = doc["zeroTrackEvents"].to<JsonArray>();
+    for (uint8_t i = 0; i < evn; i++) {
+      JsonObject o = evs.add<JsonObject>();
+      if (ev[i].epoch) o["epoch"] = ev[i].epoch;
+      else o["epoch"] = nullptr;
+      o["agoMs"] = (uint32_t)(millis() - ev[i].atMs);
+      o["stepG"] = ev[i].stepG;
+      o["totalG"] = ev[i].totalG;
+      o["limited"] = ev[i].limited;
+    }
+    String out; serializeJson(doc, out);
+    server.send(200, "application/json", out);
+  });
+
+  // Auto-zero tracking on/off (persisted). Without ?enabled= it only reports the state.
+  server.on("/scaletrack", []() {
+    if (server.hasArg("enabled")) {
+      g_zeroTrackEnabled = server.arg("enabled").toInt() != 0;
+      Preferences p; p.begin("octoscale", false);
+      p.putBool("azt", g_zeroTrackEnabled);
+      p.end();
+      dbgLogf("Scale auto-zero tracking %s", g_zeroTrackEnabled ? "enabled" : "disabled");
+    }
+    JsonDocument doc;
+    doc["enabled"] = g_zeroTrackEnabled;
     String out; serializeJson(doc, out);
     server.send(200, "application/json", out);
   });
@@ -3093,6 +3166,7 @@ void startWebServer() {
       g_ledOnboard = p.getBool("ledOnboard", g_ledOnboard);
       g_ledPin2 = p.getBool("ledPin2", g_ledPin2);
       g_dbgLogEnabled = p.getBool("dbgLogEn", g_dbgLogEnabled);
+      g_zeroTrackEnabled = p.getBool("azt", g_zeroTrackEnabled);
       g_fwOnlineEnabled = p.getBool("fwOnline", g_fwOnlineEnabled);
       p.end();
     }
@@ -3471,10 +3545,91 @@ void startArduinoOTA() {
 void pn5180Task(void *param);  // forward declaration (defined after setup())
 void dbPingTask(void *param);  // forward declaration (defined after setup())
 
+// Newest first; the oldest entry drops out once SCALE_AZT_EVENTS are stored.
+static void zeroTrackRecord(float stepG, float totalG, bool limited) {
+  ZeroTrackEvent e = { resetLogWallEpoch(), millis(), stepG, totalG, limited };
+  taskENTER_CRITICAL(&g_zeroTrackMux);
+  for (int i = SCALE_AZT_EVENTS - 1; i > 0; i--) g_zeroTrackEvents[i] = g_zeroTrackEvents[i - 1];
+  g_zeroTrackEvents[0] = e;
+  if (g_zeroTrackEventCount < SCALE_AZT_EVENTS) g_zeroTrackEventCount++;
+  taskEXIT_CRITICAL(&g_zeroTrackMux);
+}
+
+// One fresh sample (unclamped grams) -> moving average (g_weight), display value
+// (g_weightDisplay) and, on a quiet empty scale, an auto-zero step. scaleTask only: it
+// moves the HX711 offset.
+static void scaleSmoothAndTrack(float measured, float *buf, uint8_t &n, uint8_t &idx,
+                                float &mean, float &shown, uint32_t &quietSince) {
+  static float quietSum = 0.0f;  // sum and count of the samples since quietSince
+  static uint32_t quietCnt = 0;
+  // A clear jump (spool placed/removed) restarts the average so the reading follows at once.
+  if (n > 0 && fabsf(measured - mean) > SCALE_STEP_G) n = idx = 0;
+  buf[idx] = measured;
+  idx = (idx + 1) % SCALE_AVG_SAMPLES;
+  if (n < SCALE_AVG_SAMPLES) n++;
+  float sum = 0.0f, lo = buf[0], hi = buf[0];
+  for (uint8_t i = 0; i < n; i++) {
+    sum += buf[i];
+    if (buf[i] < lo) lo = buf[i];
+    if (buf[i] > hi) hi = buf[i];
+  }
+  mean = sum / n;
+
+  // Auto-zero step: full window, quiet for a while, close to zero but not within noise.
+  uint32_t now = millis();
+  bool quiet = n == SCALE_AVG_SAMPLES && (hi - lo) < SCALE_AZT_QUIET_G &&
+               fabsf(mean) < SCALE_AZT_BAND_G;
+  if (!quiet || !quietSince) { quietSum = 0.0f; quietCnt = 0; }
+  if (!quiet) quietSince = 0;
+  else if (!quietSince) quietSince = now ? now : 1;
+  if (quiet) { quietSum += measured; quietCnt++; }
+  float quietMean = quietCnt ? quietSum / quietCnt : 0.0f;
+  if (quiet && g_zeroTrackEnabled && !g_zeroTrackLimited && !g_tareReq &&
+      g_scaleZeroState == ZERO_OK && g_calFactor != DEFAULT_CALIBRATION_FACTOR &&
+      now - quietSince >= SCALE_AZT_QUIET_MS && fabsf(quietMean) >= SCALE_AZT_MIN_STEP_G) {
+    float step = quietMean;
+    float total = g_zeroTrackG + step;
+    bool limited = false;
+    if (total > SCALE_AZT_MAX_G)       { step = SCALE_AZT_MAX_G - g_zeroTrackG;  total = SCALE_AZT_MAX_G;  limited = true; }
+    else if (total < -SCALE_AZT_MAX_G) { step = -SCALE_AZT_MAX_G - g_zeroTrackG; total = -SCALE_AZT_MAX_G; limited = true; }
+    // Shift the offset so the current reading becomes zero; the window follows along.
+    scale.set_offset(scale.get_offset() + lroundf(step * g_calFactor));
+    for (uint8_t i = 0; i < n; i++) buf[i] -= step;
+    mean -= step;
+    g_zeroTrackG = total;
+    g_zeroTrackLimited = limited;
+    zeroTrackRecord(step, total, limited);
+    dbgLogf("Scale auto-zero: %+.2f g, total %+.2f g%s", step, total,
+            limited ? " -> limit reached, tracking stopped (tare to reset)" : "");
+    quietSince = now;  // next step only after another quiet window
+    quietSum = 0.0f;
+    quietCnt = 0;
+  }
+
+  g_weightUnclamped = mean;
+  float w = mean < 0.0f ? 0.0f : mean;
+  g_weight = w;
+  // Dead band around zero with hysteresis, then move only on a clear change.
+  if (shown == 0.0f) {
+    if (w >= SCALE_DISPLAY_ZERO_G) shown = roundf(w * 10.0f) / 10.0f;
+  } else if (w < SCALE_DISPLAY_ZERO_IN_G) {
+    shown = 0.0f;
+  } else if (fabsf(w - shown) >= SCALE_DISPLAY_HYST_G) {
+    shown = roundf(w * 10.0f) / 10.0f;
+  }
+  g_weightDisplay = shown;
+}
+
 // HX711 in its own task. scale.get_units() blocks briefly -> shouldn't run in loop(),
 // so HTTP/OTA stay free. Pinned to core 0, loop/WiFi on core 1.
 void scaleTask(void *param) {
   unsigned long lastPrint = 0;
+  // Moving-average window (unclamped grams), display state and the auto-zero quiet timer.
+  float avgBuf[SCALE_AVG_SAMPLES];
+  uint8_t avgN = 0, avgIdx = 0;
+  float avgMean = 0.0f;
+  float shown = 0.0f;
+  uint32_t quietSince = 0;
   for (;;) {
     // Handle a tare request (web UI/TFT) here -> no concurrent HX711 access.
     if (g_tareReq) {
@@ -3482,6 +3637,15 @@ void scaleTask(void *param) {
       if (g_scaleReady) {
         scale.tare(20);
         g_weight = 0;
+        g_weightUnclamped = 0;
+        g_weightDisplay = 0;
+        avgN = avgIdx = 0;
+        avgMean = 0.0f;
+        shown = 0.0f;
+        quietSince = 0;
+        // A tare is a fresh zero point: tracking starts over, the event list stays.
+        g_zeroTrackG = 0.0f;
+        g_zeroTrackLimited = false;
         // A manual tare is the one statement the firmware cannot make itself: a human has
         // confirmed that whatever is on the scale right now IS the intended zero point.
         // That is why there is deliberately no empty-check here -- a permanently mounted
@@ -3535,9 +3699,9 @@ void scaleTask(void *param) {
       }
     }
     if (g_scaleHxReady) {
-      float grams = scale.get_units(1);
-      const float measured = grams;   // unclamped, for raw/noise below
-      // A few tenths of a gram below zero is noise around the zero point -> keep clamping.
+      const float measured = scale.get_units(1);   // unclamped, for raw/noise below
+      // A few tenths of a gram below zero is noise around the zero point -> keep clamping
+      // (done on the moving average in scaleSmoothAndTrack()).
       // A clearly negative value is real information: it says the zero point sits ABOVE
       // the current resting reading. That is precisely the information the silent clamp
       // used to destroy -- after a boot with a load on the scale, the empty scale showed a
@@ -3549,15 +3713,11 @@ void scaleTask(void *param) {
       // removed later. The reading then drops well below zero and the state flips at
       // runtime. Guarding on ZERO_OK keeps this from spamming the log and from overwriting
       // a state that startScale() already decided.
-      if (grams < 0) {
-        if (grams < -SCALE_ZERO_TOL_G && g_scaleZeroState == ZERO_OK) {
-          g_scaleZeroState = ZERO_SUSPECT;
-          g_scaleZeroDelta = (long)(grams * g_calFactor);
-          dbgLogf("Scale zero: reading %.1f g below zero -> zero point marked unverified", grams);
-        }
-        grams = 0;
+      if (measured < -SCALE_ZERO_TOL_G && g_scaleZeroState == ZERO_OK) {
+        g_scaleZeroState = ZERO_SUSPECT;
+        g_scaleZeroDelta = (long)(measured * g_calFactor);
+        dbgLogf("Scale zero: reading %.1f g below zero -> zero point marked unverified", measured);
       }
-      g_weight = g_weight * 0.7f + grams * 0.3f;  // light smoothing (1 sample)
       // Diagnostics: raw (unscaled, untared) ADC value + rolling noise window. Cheap --
       // reuses the conversion already clocked out for get_units() above, no extra HX711
       // transaction (get_value() would trigger a second blocking read). From the unclamped
@@ -3569,6 +3729,8 @@ void scaleTask(void *param) {
       g_scaleNoiseBuf[g_scaleNoiseIdx] = raw;
       g_scaleNoiseIdx = (g_scaleNoiseIdx + 1) % SCALE_NOISE_WINDOW;
       if (g_scaleNoiseCount < SCALE_NOISE_WINDOW) g_scaleNoiseCount++;
+      // After the raw value: an auto-zero step moves the offset raw was computed against.
+      scaleSmoothAndTrack(measured, avgBuf, avgN, avgIdx, avgMean, shown, quietSince);
       // Weight trace only when the debug log is armed AND the weight actually changed:
       // the board normally runs on external power with no serial monitor attached, so
       // an unconditional 2 Hz printf just formats a string into the void. dbgLog is
@@ -3986,6 +4148,7 @@ void setup() {
     g_blActive = p.getUChar("blActive", 255);
     g_blDim = p.getUChar("blDim", 40);
     g_blTimeoutSec = p.getUShort("blTimeout", 30);
+    g_zeroTrackEnabled = p.getBool("azt", true);
     g_buzEnabled = p.getBool("buzEn", true);
     g_buzMode = p.getUChar("buzMode", 1);  // default passive
     g_buzVol = p.getUChar("buzVol", 200);

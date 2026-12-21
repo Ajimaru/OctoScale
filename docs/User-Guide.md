@@ -225,7 +225,7 @@ Two results are worth understanding:
 
 One-point calibration needs a single known reference weight. Two-point calibration uses a light and a heavy reference and checks linearity, which catches a load cell mounted under strain.
 
-The calibration factor lives in NVS and survives reboots and OTA updates. The HX711 panel shows chip readiness, the raw ADC value, and noise; unstable noise here is a wiring or supply problem, not a calibration problem.
+The calibration factor lives in NVS and survives reboots and OTA updates. The HX711 panel shows chip readiness, the raw ADC value, and noise; unstable noise here is a wiring or supply problem, not a calibration problem. Below that, **Auto-zero tracking** keeps the empty scale at zero by correcting slow drift in small steps. The panel shows the correction so far against its ±3 g limit, the current residual, and the last three steps with their time. Once the limit is reached, tracking stops and the drift shows on the display; press **Tare** on the empty scale to start over. The switch turns tracking off; the display still shows 0.0 g for anything below 1 g.
 
 ### Setup
 
@@ -277,6 +277,7 @@ A tag that reads intermittently by position is usually the 470 µF capacitor mis
 
 - **Negative when loaded** — the load cell wires are swapped. Exchange white and green at the HX711.
 - **Shows a weight with nothing on it, or the Scale tab says the zero point is unverified** — the reading no longer matches the stored zero point, and the device is showing you that rather than hiding it. The usual cause is a restart while something was on the scale; removing a holder that was part of the zero point does the same. Clear the scale and press **Tare**. Saving a weight is blocked until you do, so nothing wrong reaches the database or your tags in the meantime.
+- **Shows 1 g or more on the empty scale, and the Scale tab says the drift limit is reached** — the scale has drifted more than auto-zero tracking may correct. Clear the scale and press **Tare**. If it keeps happening, check the noise value and the mounting below.
 - **Drifting or noisy** — check the HX711 noise value in the Scale tab. Steady noise with a stable supply points at a mechanical problem: the load cell must be able to flex freely, bolted at one end only.
 - **Consistently off by a factor** — recalibrate, preferably two-point.
 

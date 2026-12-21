@@ -187,6 +187,8 @@ static const BkSetting BK_SETTINGS[] = {
   // System.
   { "dbgLogEn",   BK_BOOL },
   { "fwOnline",   BK_BOOL },
+  // Scale.
+  { "azt",        BK_BOOL },
 };
 static const size_t BK_SETTINGS_COUNT = sizeof(BK_SETTINGS) / sizeof(BK_SETTINGS[0]);
 
