@@ -476,7 +476,7 @@ static void menuCenterTick() {
     // Showing it in the accent color like any good reading would assert exactly the
     // confidence that is missing, so it takes the warning color instead.
     uint16_t wcol = scaleZeroTrusted() ? MENU_WEIGHT : MENU_WARN_FG;
-    String ws = String(g_weight, 1) + " g";
+    String ws = String(g_weightDisplay, 1) + " g";
     // The color has to be part of the cache key. The sprite is only rebuilt when the
     // DISPLAYED STRING changes, so a zero-point state that flips while the reading sits
     // still -- the exact case here, since the load is not moving -- would otherwise keep
@@ -866,7 +866,7 @@ static void menuRenderTestNfc() {
 static void menuTestScaleValue() {
   int w = g_tft.width(), midY = g_tft.height() / 2;
   char buf[16];
-  if (g_scaleReady) snprintf(buf, sizeof(buf), "%.1f g", g_weight);
+  if (g_scaleReady) snprintf(buf, sizeof(buf), "%.1f g", g_weightDisplay);
   else snprintf(buf, sizeof(buf), "n/a");
   g_tft.loadFont(OctoFontBig);
   int bandH = g_tft.fontHeight() + 8;
@@ -1044,7 +1044,7 @@ static void menuTestNfcTick() {
 static String g_testScaleLastStr = "";
 static void menuTestScaleTick() {
   char buf[16];
-  if (g_scaleReady) snprintf(buf, sizeof(buf), "%.1f", g_weight);
+  if (g_scaleReady) snprintf(buf, sizeof(buf), "%.1f", g_weightDisplay);
   else snprintf(buf, sizeof(buf), "n/a");
   String cur = String(buf);
   if (cur != g_testScaleLastStr) { g_testScaleLastStr = cur; menuTestScaleValue(); }

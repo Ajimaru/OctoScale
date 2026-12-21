@@ -8,6 +8,8 @@ NFC filament scale for OctoPrint and SpoolManagerExtended. This page summarizes 
 - One-point quick calibration and two-point linearity-checked calibration.
 - Calibration factor stored in NVS and retained across reboots and OTA updates.
 - Zero point stored in NVS and checked against a fresh reading at every boot, so a restart while a spool sits on the scale cannot silently adopt that spool's weight as zero. An unconfirmed zero point is shown on the TFT and in the web UI and blocks saving a weight until the scale is tared. Requires a calibrated device.
+- Steady readout: moving average, a dead band that shows 0.0 g below 1 g, and hysteresis on the last digit. Saved weights use the averaged value without the dead band.
+- Auto-zero tracking (can be switched off): slow drift of the empty scale is corrected in small steps, capped at ±3 g since the last tare. The drift and the last three steps are shown in the Scale tab.
 
 ## NFC
 

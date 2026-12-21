@@ -273,6 +273,14 @@ Both surfaces report the same thing the same way: the reading takes the warning 
 
 Thresholds live in grams (`SCALE_ZERO_TOL_G`) and convert to counts at runtime, with a floor so they never fall under the cell's own noise. On an uncalibrated device the factor is the 1.0 placeholder, grams are meaningless, and the stored offset is treated as not comparable — the guard is inactive until the device is calibrated.
 
+### Smoothing, display value and auto-zero tracking
+
+`scaleSmoothAndTrack` turns each HX711 sample into two values. `g_weight` is a moving average over eight samples (about 0.8 s), clamped at zero; it is what weighing saves to the database and the tag. A sample more than 2 g away from the average restarts the window, so a placed spool shows up at once instead of fading in. `g_weightDisplay` is what the TFT and `/weight` show: 0.0 below 1 g (with the way back to 0 only below 0.8 g, so the boundary does not flicker), and above that it moves only when the average has changed by at least 0.4 g, because the reading wanders slowly by about ±0.15 g even under a constant load. The rest of the firmware keeps reading `g_weight`, so the dead band never reaches a saved value.
+
+Auto-zero tracking pulls a quiet, empty scale back to zero. A step happens when the full window is within ±1 g, its spread has stayed under 0.3 g for 10 s, the zero point is `ok`, the device is calibrated, and the mean over that whole quiet period is at least 0.3 g off zero. The long mean matters: the resting reading wanders slowly by about ±0.2 g, and deciding on the eight-sample average made tracking chase that wander back and forth. The step shifts the offset by the quiet-period mean and then waits for another quiet period. Steps are not written to NVS; the boot check refreshes the stored offset anyway. The total since the last tare or boot is capped at ±3 g: a step that reaches the cap stops tracking, the drift becomes visible on the display, and only a tare resets it. The cap is what keeps a slow real load, or a drifting cell, from being hidden for good.
+
+The last three steps live in a RAM ring buffer, guarded by a spinlock because `/scaleinfo` reads them from the other core. `/scaleinfo` reports `zeroTrackEnabled`, `zeroTrackG`, `zeroTrackMaxG`, `zeroTrackLimited`, `zeroDriftG` (the unclamped average) and `zeroTrackEvents` (`epoch`, `agoMs`, `stepG`, `totalG`, `limited`, newest first). Tracking is switched with `/scaletrack?enabled=0|1`, stored as the `azt` key and included in backups; it defaults to on. Switching it off stops further steps but leaves the applied correction in the offset until the next tare.
+
 ## WiFi and OctoPrint integration
 
 WiFiManager provides normal station setup, AP fallback, captive portal, credential storage, reconnect attempts, and WiFi scanning. Keep connection retries and timeouts long enough for slow routers before starting the fallback AP.
